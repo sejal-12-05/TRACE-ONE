@@ -4,6 +4,8 @@ import csv
 import io
 import json
 import math
+import os
+import secrets
 import sqlite3
 import statistics
 from contextlib import asynccontextmanager
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -62,12 +64,45 @@ app = FastAPI(
     description="Synthetic One Health evidence-linking research prototype",
     lifespan=lifespan,
 )
+
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+)
+
+
+def parse_cors_origins(value: str | None) -> list[str]:
+    if value is None:
+        return list(DEFAULT_CORS_ORIGINS)
+    return [origin.strip().rstrip("/") for origin in value.split(",") if origin.strip()]
+
+
+def require_write_token(authorization: str | None = Header(default=None)) -> None:
+    expected = os.getenv("TRACE_ONE_WRITE_TOKEN")
+    if not expected:
+        raise HTTPException(503, "Write access is not configured on this server.")
+    if len(expected) < 32:
+        raise HTTPException(503, "Write access token must be at least 32 characters.")
+
+    scheme, separator, supplied = (authorization or "").partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not separator
+        or not supplied
+        or not secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+    ):
+        raise HTTPException(
+            401,
+            "A valid bearer token is required for write operations.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173", "http://127.0.0.1:5173",
-        "http://localhost:5174", "http://127.0.0.1:5174",
-    ],
+    allow_origins=parse_cors_origins(os.getenv("CORS_ORIGINS")),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -267,7 +302,7 @@ def get_events(category: str | None = None, location: str | None = None, search:
     return [public_record(item) for item in data]
 
 
-@app.post("/api/reports", status_code=201)
+@app.post("/api/reports", status_code=201, dependencies=[Depends(require_write_token)])
 def create_report(report: ReportCreate) -> dict[str, Any]:
     categories = {"Animal Health", "Human Health", "Environmental Health"}
     if report.category not in categories:
@@ -524,7 +559,7 @@ def get_investigations() -> list[dict[str, Any]]:
         return results
 
 
-@app.patch("/api/investigations/{investigation_id}")
+@app.patch("/api/investigations/{investigation_id}", dependencies=[Depends(require_write_token)])
 def update_investigation(investigation_id: str, update: InvestigationUpdate) -> dict[str, Any]:
     allowed_status = {"Open", "Under Review", "Escalated", "Closed"}
     allowed_priority = {"Routine", "Elevated", "High", "Critical"}
@@ -671,7 +706,7 @@ def get_simulations() -> list[dict[str, Any]]:
     return history
 
 
-@app.post("/api/simulations")
+@app.post("/api/simulations", dependencies=[Depends(require_write_token)])
 def run_simulation(request: SimulationRequest) -> dict[str, Any]:
     data = records()
     total = len(data)

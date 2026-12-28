@@ -81,11 +81,13 @@ From `TRACE-ONE/backend`:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+$env:TRACE_ONE_WRITE_TOKEN = (python -c "import secrets; print(secrets.token_urlsafe(32))")
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 API health: <http://127.0.0.1:8000/api/health>  
 Interactive API reference: <http://127.0.0.1:8000/docs>
+Read-only API endpoints remain public. Report creation, investigation updates, and simulation creation require the token configured in `TRACE_ONE_WRITE_TOKEN`. Set it only in the backend process environment; do not commit it.
 
 ### 2. Start the frontend
 
@@ -97,6 +99,25 @@ npm run dev
 ```
 
 Open the Vite URL (normally <http://localhost:5173>). The frontend expects the API at `http://127.0.0.1:8000/api`.
+For a different API URL, set `VITE_API_BASE_URL` in the frontend build environment; if unset, the local API URL above is used.
+
+## Free Render demo deployment
+
+The root `render.yaml` defines a free FastAPI web service and a static frontend. It disables automatic deploys; review and trigger deploys manually in Render. Connect the GitHub repository to Render and create the services from this Blueprint.
+
+During Blueprint setup, provide:
+
+- `CORS_ORIGINS`: the exact frontend origin, such as `https://trace-one-frontend.onrender.com` (no path or trailing slash).
+- `VITE_API_BASE_URL`: the backend URL ending in `/api`, such as `https://trace-one-api.onrender.com/api`.
+- `TRACE_ONE_WRITE_TOKEN`: a long, unique demo write token, stored only in the backend service environment. Share it only with trusted judges/operators.
+
+Render may assign a different service hostname if a name is unavailable. Use the actual URLs shown in the Render dashboard. If either URL changes, update the matching environment variable and redeploy; the Vite URL is embedded at frontend build time. The static-site rewrite in the Blueprint supports direct visits and refreshes on React Router routes. The API health check uses `/api/health`.
+
+This free configuration intentionally keeps the existing SQLite backend and uses fresh synthetic demo data. The SQLite database is excluded from Git. Render Free web services have an ephemeral filesystem and cannot attach a persistent disk: database writes, investigation updates, and simulation history can be lost when the service spins down, restarts, or redeploys. The app seeds demonstration records when it starts with an empty database. Expect a cold-start delay after inactivity; do not use this deployment for durable data.
+
+### Public write access
+
+Read-only endpoints remain public. Report creation, investigation updates, and simulation creation require an `Authorization: Bearer` token checked by the backend using a constant-time comparison. On the first write in a browser tab, the frontend prompts the operator for the token and keeps it only in memory until the tab reloads. The token is sent with write requests over HTTPS; it is not embedded in the frontend build, stored in a frontend environment variable, or committed to Git. Configure `TRACE_ONE_WRITE_TOKEN` only in the backend environment. Missing server configuration fails closed: write requests return `503`, while read-only pages remain available. CORS is not an authentication mechanism; rate limiting remains a useful additional safeguard for public hosting.
 
 ## API endpoints
 

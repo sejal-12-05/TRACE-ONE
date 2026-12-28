@@ -2,13 +2,21 @@ import csv
 import io
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.database import InvestigationRecord, ReportRecord, SessionLocal
-from app.main import app, distance_km, missing_evidence_fields, score_pair
+from app.main import app, distance_km, missing_evidence_fields, parse_cors_origins, score_pair
 
 
 client = TestClient(app)
+TEST_WRITE_TOKEN = "test-only-write-token-for-automated-tests"
+WRITE_HEADERS = {"Authorization": f"Bearer {TEST_WRITE_TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def configure_write_token(monkeypatch):
+    monkeypatch.setenv("TRACE_ONE_WRITE_TOKEN", TEST_WRITE_TOKEN)
 
 
 def test_dashboard_and_seed_data_are_available():
@@ -24,9 +32,67 @@ def test_vite_fallback_port_is_allowed_by_api_cors():
     response = client.options("/api/dashboard", headers={
         "Origin": "http://127.0.0.1:5174",
         "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization,content-type",
     })
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5174"
+    assert "authorization" in response.headers["access-control-allow-headers"].lower()
+
+
+def test_cors_origins_default_to_local_development_origins():
+    assert parse_cors_origins(None) == [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ]
+
+
+def test_cors_origins_can_be_configured_for_deployment():
+    assert parse_cors_origins(" https://trace-one.onrender.com/, https://preview.example.com ") == [
+        "https://trace-one.onrender.com",
+        "https://preview.example.com",
+    ]
+    assert parse_cors_origins("") == []
+
+
+def test_write_routes_reject_missing_and_invalid_tokens():
+    report = {
+        "category": "Animal Health", "location": "Synthetic test region",
+        "latitude": 29.5, "longitude": 75.5,
+        "observation_type": "test report", "source_type": "test feed",
+    }
+    unauthorized = {"Authorization": "Bearer incorrect-test-token"}
+
+    for headers in ({}, unauthorized):
+        assert client.post("/api/reports", json=report, headers=headers).status_code == 401
+        assert client.patch(
+            "/api/investigations/INV-001", json={"priority": "High"}, headers=headers,
+        ).status_code == 401
+        assert client.post(
+            "/api/simulations", json={"missing_follow_up_percent": 0}, headers=headers,
+        ).status_code == 401
+
+
+def test_write_routes_fail_closed_without_server_token(monkeypatch):
+    monkeypatch.delenv("TRACE_ONE_WRITE_TOKEN")
+    assert client.get("/api/dashboard").status_code == 200
+    response = client.post(
+        "/api/simulations",
+        json={"missing_follow_up_percent": 0},
+        headers=WRITE_HEADERS,
+    )
+    assert response.status_code == 503
+
+
+def test_write_routes_reject_short_server_tokens(monkeypatch):
+    monkeypatch.setenv("TRACE_ONE_WRITE_TOKEN", "too-short")
+    response = client.post(
+        "/api/simulations",
+        json={"missing_follow_up_percent": 0},
+        headers=WRITE_HEADERS,
+    )
+    assert response.status_code == 503
 
 
 def test_dashboard_investigations_include_the_sla_fields_used_by_the_ui():
@@ -127,7 +193,7 @@ def test_missing_queue_csv_applies_search_and_category_filters():
 
 
 def test_simulation_missingness_reduces_completeness_and_increases_uncertainty():
-    response = client.post("/api/simulations", json={"missing_follow_up_percent": 40})
+    response = client.post("/api/simulations", json={"missing_follow_up_percent": 40}, headers=WRITE_HEADERS)
     assert response.status_code == 200
     result = response.json()
     assert result["simulated_completeness"] < result["original_completeness"]
@@ -138,7 +204,7 @@ def test_simulation_missingness_reduces_completeness_and_increases_uncertainty()
 
 def test_simulation_assigns_each_gap_and_keeps_source_records_unchanged():
     original_events = client.get("/api/events").json()
-    response = client.post("/api/simulations", json={"missing_follow_up_percent": 40})
+    response = client.post("/api/simulations", json={"missing_follow_up_percent": 40}, headers=WRITE_HEADERS)
     assert response.status_code == 200
     result = response.json()
     assignments = result["follow_up_task_assignments"]
@@ -160,13 +226,15 @@ def test_missing_evidence_cannot_raise_pair_score_and_unrelated_neighbors_are_no
     assert score_pair(incomplete, peer)["score"] <= score_pair(complete, peer)["score"]
     result = client.post("/api/simulations", json={
         "missing_follow_up_percent": 0, "unrelated_nearby_events": 10,
-    }).json()
+    }, headers=WRITE_HEADERS).json()
     assert result["unrelated_nearby_suggested_links"] == 0
 
 
 def test_simulation_history_is_readable_without_mutating_report_data():
     before = client.get("/api/events").json()
-    result = client.post("/api/simulations", json={"missing_follow_up_percent": 0}).json()
+    result = client.post(
+        "/api/simulations", json={"missing_follow_up_percent": 0}, headers=WRITE_HEADERS,
+    ).json()
     history = client.get("/api/simulations")
     assert history.status_code == 200
     saved = next(item for item in history.json() if item["run_id"] == result["run_id"])
@@ -180,7 +248,9 @@ def test_simulation_history_is_readable_without_mutating_report_data():
 
 
 def test_invalid_investigation_status_is_rejected():
-    response = client.patch("/api/investigations/INV-001", json={"status": "Confirmed"})
+    response = client.patch(
+        "/api/investigations/INV-001", json={"status": "Confirmed"}, headers=WRITE_HEADERS,
+    )
     assert response.status_code == 422
 
 
@@ -211,7 +281,7 @@ def test_simulation_applies_delay_duplicate_and_location_parameters():
         "duplicate_frequency_percent": 10,
         "location_precision_km": 20,
         "unrelated_nearby_events": 2,
-    })
+    }, headers=WRITE_HEADERS)
     assert response.status_code == 200
     result = response.json()
     assert result["delayed_reports"] > 0
@@ -231,21 +301,23 @@ def test_investigation_priority_update_persists():
     temporary_sla = 24 if before["sla_hours"] != 24 else 48
     updated = client.patch(f"/api/investigations/{before['id']}", json={
         "priority": temporary_priority, "sla_hours": temporary_sla,
-    })
+    }, headers=WRITE_HEADERS)
     assert updated.status_code == 200
     persisted = next(item for item in client.get("/api/investigations").json() if item["id"] == before["id"])
     assert persisted["priority"] == temporary_priority
     assert persisted["sla_hours"] == temporary_sla
     restored = client.patch(f"/api/investigations/{before['id']}", json={
         "priority": before["priority"], "sla_hours": before["sla_hours"],
-    })
+    }, headers=WRITE_HEADERS)
     assert restored.status_code == 200
 
 
 def test_reopening_a_closed_case_does_not_count_another_closure():
     before = client.get("/api/sla").json()["closed_count"]
     closed_case = next(item for item in client.get("/api/investigations").json() if item["status"] == "Closed")
-    response = client.patch(f"/api/investigations/{closed_case['id']}", json={"status": "Open"})
+    response = client.patch(
+        f"/api/investigations/{closed_case['id']}", json={"status": "Open"}, headers=WRITE_HEADERS,
+    )
     assert response.status_code == 200
     assert client.get("/api/sla").json()["closed_count"] == before
 
@@ -288,7 +360,7 @@ def test_report_creation_persists_follow_up_investigation_and_cleans_up():
     response = client.post("/api/reports", json={
         "category": "Animal Health", "location": "Test region", "latitude": 29.5, "longitude": 75.5,
         "observation_type": "test report", "source_type": "test feed",
-    })
+    }, headers=WRITE_HEADERS)
     assert response.status_code == 201
     report_id = response.json()["id"]
     investigation_id = f"INV-N{int(report_id.split('-')[1]):03d}"

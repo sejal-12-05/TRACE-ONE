@@ -14,7 +14,8 @@ import type { GeoJsonObject } from 'geojson'
 import { CircleMarker, GeoJSON, LayersControl, LayerGroup, MapContainer, Pane, Popup, TileLayer } from 'react-leaflet'
 import MetricCard from './components/MetricCard'
 
-const API = 'http://127.0.0.1:8000/api'
+const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api').replace(/\/+$/, '')
+let writeToken: string | null = null
 const categoryColors: Record<string, string> = {
   'Animal Health': '#f5b33d', 'Human Health': '#f16b5b', 'Environmental Health': '#65b981',
 }
@@ -86,12 +87,23 @@ const AppContext = createContext<AppState>({ data: null, refresh: async () => {}
 const useApp = () => useContext(AppContext)
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method)
+  if (isWrite && !writeToken) {
+    const enteredToken = window.prompt('Enter the demo write token provided by the project owner.')
+    if (!enteredToken?.trim()) throw new Error('Write access was not provided.')
+    writeToken = enteredToken.trim()
+  }
+  const headers = new Headers(init?.headers)
+  headers.set('Content-Type', 'application/json')
+  if (isWrite && writeToken) headers.set('Authorization', `Bearer ${writeToken}`)
   const response = await fetch(`${API}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    headers,
   })
   if (!response.ok) {
     const body = await response.json().catch(() => ({ detail: response.statusText }))
+    if (response.status === 401 && isWrite) writeToken = null
     throw new Error(body.detail || `Request failed (${response.status})`)
   }
   return response.json() as Promise<T>
